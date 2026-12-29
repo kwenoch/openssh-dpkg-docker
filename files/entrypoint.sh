@@ -10,13 +10,67 @@ set -o pipefail
 apt update
 apt upgrade -y
 
-## prep openssh directories
-cd "$(mktemp -d '/tmp/openssh-build-XXXX')"
+## prep openssh and openssl directories
+export OPENSSH_DIR="$(mktemp -d '/tmp/openssh-build-XXXX')"
+export OPENSSL_DIR="$(mktemp -d '/tmp/openssl-build-XXXX')"
 
-## clone latest openssh from debian-salsa
-git clone "${GIT_REPO}" ./build
-cd ./build
-rm -r -f ./.git
+## clone latest openssh and openssl from debian-salsa
+git clone --depth 3 --single-branch --branch "${OPENSSH_GIT_BRANCH}" "${OPENSSH_GIT_REPO}" "${OPENSSH_DIR}/src"
+rm -r -f "${OPENSSH_DIR}/src/.git"
+git clone --depth 3 --single-branch --branch "${OPENSSL_GIT_BRANCH}" "${OPENSSL_GIT_REPO}" "${OPENSSL_DIR}/src"
+rm -r -f "${OPENSSL_DIR}/src/.git"
+
+## work on openssl
+cd "${OPENSSL_DIR}/src"
+
+## divine our openssl version
+export OPENSSL_VER="$(dpkg-query -f '${Version}' -W openssl || true)"
+[[ -z ${OPENSSL_VER} ]] && export OPENSSL_VER='0.0.0'
+
+OPENSSL_UPSTREAM_MAJOR="$(. ./VERSION.dat && echo $MAJOR)"
+OPENSSL_UPSTREAM_MINOR="$(. ./VERSION.dat && echo $MINOR)"
+OPENSSL_UPSTREAM_PATCH="$(. ./VERSION.dat && echo $PATCH)"
+export OPENSSL_UPSTREAM_VER="${OPENSSL_UPSTREAM_MAJOR}.${OPENSSL_UPSTREAM_MINOR}.${OPENSSL_UPSTREAM_PATCH}"
+
+## set STATIC_OPENSSL if we are behind, we need to be cutting-edge
+## unless the operator has specifically asked for no static linking
+if [[ ${STATIC_OPENSSL} != 0 ]] && dpkg --compare-versions "${OPENSSL_VER}" lt "${OPENSSL_UPSTREAM_VER}"; then
+    export STATIC_OPENSSL=1
+fi
+
+## so, are we building openssl?
+if [[ ${STATIC_OPENSSL} == 1 ]]; then
+    ## check out build-dep from control is correct, bail if not
+    apt build-dep -y ./ || true
+    if ! dpkg-checkbuilddeps; then
+        echo "E: failed to install build-dep for $(pwd)"
+        exit 1
+    fi
+
+    export DPKG_CFLAGS="$(dpkg-buildflags --get CFLAGS)"
+    export DPKG_CPPFLAGS="$(dpkg-buildflags --get CPPFLAGS)"
+    export DPKG_LDFLAGS="$(dpkg-buildflags --get LDFLAGS)"
+
+    env CFLAGS="$DPKG_CFLAGS" CPPFLAGS="$DPKG_CPPFLAGS" LDFLAGS="$DPKG_LDFLAGS" \
+        ./config --prefix="${OPENSSL_DIR}" --openssldir="${OPENSSL_DIR}" no-shared no-tests no-dgram -fPIC
+
+    make -j${N_JOBS}
+    make install_sw
+fi
+
+## work on openssh
+cd "${OPENSSH_DIR}/src"
+
+## configure for static openssl linking
+if [[ ${STATIC_OPENSSL} == 1 ]]; then
+    sed -i "s|-lcrypto|${OPENSSL_DIR}/lib/libcrypto.a -lz -ldl -pthread|g" configure configure.ac
+
+    sed -i '/libssl-dev/d' debian/control
+    sed -i "/^confflags += --with-ssl-engine/aconfflags += --with-ssl-dir=${OPENSSL_DIR}" debian/rules
+    sed -i "/^confflags += --with-ssl-dir/aconfflags_udeb += --with-ssl-dir=${OPENSSL_DIR}" debian/rules
+    sed -i '/confflags += --with-ssl-engine/d' debian/rules
+    sed -i "/^override_dh_auto_configure-arch:/iDEB_CONFIGURE_SCRIPT_ENV += LD_LIBRARY_PATH=${OPENSSL_DIR}" debian/rules
+fi
 
 ## delete lines for packages we dont have
 if ! dpkg -s 'libwtmpdb-dev'; then
@@ -76,14 +130,20 @@ fi
 ## add current distro to pkg name
 export OS_ID_SHORT="${OS_ID}"
 [[ "${OS_ID}" == "debian" ]] && export OS_ID_SHORT="deb"
-sed -i "1s|)|~${OS_ID_SHORT}${OS_VERSION_ID})|" debian/changelog
+sed -i '1s/(1/(2/' debian/changelog
+if [[ ${STATIC_OPENSSL} == 1 ]]; then
+    sed "1s/)/+${OS_ID_SHORT}${OS_VERSION_ID}+openssl${OPENSSL_UPSTREAM_VER}~static1)/" debian/changelog
+else
+    sed "1s/)/+${OS_ID_SHORT}${OS_VERSION_ID}+openssl${OPENSSL_VER}~dyn1)/" debian/changelog
+fi
 
 # disable openssh-tests
 sed -i "/^%:/iBUILD_PACKAGES += -Nopenssh-tests\n" debian/rules
 sed -i '/chmod +x debian\/openssh-tests/ { /|| true/! s/$/ || true/ }' debian/rules
 
 ## build
-dpkg-buildpackage --no-sign -rfakeroot -b
+env CFLAGS="$DPKG_CFLAGS" CPPFLAGS="$DPKG_CPPFLAGS" LDFLAGS="$DPKG_LDFLAGS" \
+    dpkg-buildpackage --no-sign -rfakeroot -b
 
 ## store
 mv -f ../*.deb /openssh || echo "No deb packages created!"
@@ -92,5 +152,7 @@ mv -f ../*.deb /openssh || echo "No deb packages created!"
 cd /openssh
 apt install -f -y ./*.deb
 sshd -T
+ssh -V
 
+rm -r -f /var/lib/apt/lists/*
 exit 0

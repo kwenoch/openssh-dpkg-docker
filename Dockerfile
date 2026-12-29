@@ -16,6 +16,7 @@ RUN set -o xtrace && \
     apt update -y && \
     apt upgrade -y && \
     apt install -y \
+        autoconf \
         bash-completion \
         build-essential \
         curl \
@@ -28,7 +29,9 @@ RUN set -o xtrace && \
         file \
         git \
         git-buildpackage \
+        openssl \
         pbuilder \
+        pkgconf \
         quilt \
         xz-utils && \
     export DEBHELPER_SID_PKG="$(curl -f -s -S -L ${DEB_REPO}/pool/main/d/debhelper/ | grep -oP 'debhelper_\K[0-9]+\.[0-9]+(?:~bpo[0-9]+(?:\+[0-9]+)?)?' | sort -V | tail -n 1)" && \
